@@ -6,6 +6,7 @@
 import asyncio
 import ipaddress
 import os
+import re
 import socket
 from urllib.parse import urljoin, urlsplit
 
@@ -16,7 +17,7 @@ from mcp.server.fastmcp import FastMCP
 
 ALLOWED_SUFFIXES = (".ac.kr", ".edu")
 MAX_BYTES = 2_000_000
-MAX_CHARS = 40_000
+MAX_CHARS = 50_000
 MAX_REDIRECTS = 3
 TIMEOUT = 15.0
 UA = "Mozilla/5.0 (compatible; school-page-reader/1.0)"
@@ -61,6 +62,72 @@ def check_url(url: str) -> str | None:
     return None
 
 
+def expand_tables(soup: BeautifulSoup) -> None:
+    """합쳐진 칸(colspan, rowspan)을 풀어 모든 줄의 칸 수를 맞춘다. 머리 칸의 글은 풀린 칸마다 되풀이한다."""
+    for table in soup.find_all("table"):
+        if table.find("table"):
+            continue
+        rows = table.find_all("tr")
+        grid: list[list[str]] = []
+        carry: dict[int, tuple[int, str]] = {}  # 열 번호 -> (남은 줄 수, 글)
+        for tr in rows:
+            line: list[str] = []
+            col = 0
+            for cell in tr.find_all(["th", "td"], recursive=False):
+                while col in carry:
+                    left, text = carry[col]
+                    line.append(text)
+                    if left <= 1:
+                        del carry[col]
+                    else:
+                        carry[col] = (left - 1, text)
+                    col += 1
+                text = " ".join(cell.get_text(" ", strip=True).split()).replace("|", "/")
+                try:
+                    cs = max(1, min(int(cell.get("colspan", 1)), 30))
+                    rs = max(1, min(int(cell.get("rowspan", 1)), 60))
+                except ValueError:
+                    cs, rs = 1, 1
+                for _ in range(cs):
+                    line.append(text)
+                    if rs > 1:
+                        carry[col] = (rs - 1, text)
+                    col += 1
+            while col in carry:
+                left, text = carry[col]
+                line.append(text)
+                if left <= 1:
+                    del carry[col]
+                else:
+                    carry[col] = (left - 1, text)
+                col += 1
+            if line:
+                grid.append(line)
+        if not grid:
+            continue
+        width = max(len(r) for r in grid)
+        new = soup.new_tag("table")
+        for i, r in enumerate(grid):
+            tr = soup.new_tag("tr")
+            for text in r + [""] * (width - len(r)):
+                td = soup.new_tag("th" if i == 0 else "td")
+                td.string = text
+                tr.append(td)
+            new.append(tr)
+        table.replace_with(new)
+
+
+def script_redirect(html: str) -> str | None:
+    """글 없이 스크립트나 meta refresh로 다른 주소로 넘기는 페이지면 그 주소(글자로 적힌 것만)를 돌려준다."""
+    m = re.search(r"""<meta[^>]+http-equiv=["']?refresh["']?[^>]*url=([^"'>\s]+)""", html, re.I)
+    if m:
+        return m.group(1)
+    m = re.search(r"""location(?:\.href)?\s*=\s*["']([^"']+)["']""", html) or re.search(
+        r"""location\.(?:replace|assign)\(\s*["']([^"']+)["']""", html
+    )
+    return m.group(1) if m else None
+
+
 def to_markdown(html: str, base: str) -> str:
     soup = BeautifulSoup(html, "html.parser")
     for tag in soup(["script", "style", "noscript", "svg", "iframe", "form", "img"]):
@@ -71,6 +138,9 @@ def to_markdown(html: str, base: str) -> str:
             a.unwrap()
         else:
             a["href"] = urljoin(base, href)
+            if a.has_attr("title"):
+                del a["title"]
+    expand_tables(soup)
     title = soup.title.get_text(strip=True) if soup.title else ""
     body = soup.body or soup
     text = markdownify(str(body), heading_style="ATX")
@@ -136,6 +206,14 @@ async def read_school_page(url: str) -> str:
             if "�" in html[:3000] and encoding.lower().replace("-", "") == "utf8":
                 html = raw.decode("euc-kr", errors="replace")
             text = to_markdown(html, current) if "html" in ctype else html
+            if "html" in ctype and len(text) < 300:
+                target = script_redirect(html)
+                nxt = urljoin(current, target) if target else None
+                if nxt and nxt.rstrip("/") != current.rstrip("/"):
+                    current = nxt
+                    continue
+                if "location" in html:
+                    return f"읽지 못함: 이 주소는 스크립트로 다른 화면에 넘어갑니다. 브라우저에서 열린 뒤의 주소를 넣어 주세요. (주소: {current})"
             if not text.strip():
                 return f"읽지 못함: 페이지에 글이 없습니다. (주소: {current})"
             note = ""
