@@ -128,45 +128,143 @@ def script_redirect(html: str) -> str | None:
     return m.group(1) if m else None
 
 
-def to_markdown(html: str, base: str) -> str:
-    soup = BeautifulSoup(html, "html.parser")
-    for tag in soup(["script", "style", "noscript", "svg", "iframe", "form", "img"]):
-        tag.decompose()
-    for a in soup.find_all("a", href=True):
-        href = a["href"].strip()
-        if href.startswith(("javascript:", "mailto:", "tel:", "#")):
-            a.unwrap()
-        else:
-            a["href"] = urljoin(base, href)
-            if a.has_attr("title"):
-                del a["title"]
-    expand_tables(soup)
-    title = soup.title.get_text(strip=True) if soup.title else ""
-    body = soup.body or soup
-    text = markdownify(str(body), heading_style="ATX")
-    lines = [ln.rstrip() for ln in text.splitlines()]
+BOILER = re.compile(
+    r"(^|[-_ ])(gnb|lnb|snb|nav|navi|navigation|menu|footer|header|sitemap|quick|skip|breadcrumb|location|util|family|banner|popup|aside|side)([-_ ]|\d|$)",
+    re.I,
+)
+LINK_WORDS = (
+    "졸업", "이수", "학사", "학부", "교육과정", "교과", "규정", "요건", "수강", "전공",
+    "graduat", "requirement", "curricul", "degree", "academic", "undergrad",
+)
+PART_CHARS = 5600  # 플랫폼이 도구 결과를 6,000자에서 자르므로 한 번에 돌려주는 글을 그 안에 맞춘다
+LINK_CHARS = 1400
+
+
+def site_of(host: str) -> str:
+    labels = host.lower().rstrip(".").split(".")
+    return ".".join(labels[-3:] if host.endswith(".ac.kr") else labels[-2:])
+
+
+def clean_lines(text: str) -> str:
     out, blank = [], False
-    for ln in lines:
+    for ln in (ln.rstrip() for ln in text.splitlines()):
         if ln.strip():
             out.append(ln)
             blank = False
         elif not blank:
             out.append("")
             blank = True
-    text = "\n".join(out).strip()
-    return (f"# {title}\n\n" if title else "") + text
+    return "\n".join(out).strip()
+
+
+def parse(html: str, base: str, strip: bool = True) -> tuple[str, str, list[tuple[str, str]], int]:
+    """(제목, 본문 마크다운, 링크 목록, 페이지 전체 글 길이). strip이면 메뉴·머리·바닥 영역을 본문에서 뺀다."""
+    soup = BeautifulSoup(html, "html.parser")
+    for tag in soup(["script", "style", "noscript", "svg", "iframe", "form", "img"]):
+        tag.decompose()
+    title = soup.title.get_text(strip=True) if soup.title else ""
+    body = soup.body or soup
+    total = len(body.get_text(" ", strip=True))
+    removable = []
+    if strip:
+        for el in body.find_all(True):
+            if el.name in ("html", "body", "main"):
+                continue
+            marks = " ".join([el.get("id") or ""] + (el.get("class") or []))
+            if el.name in ("header", "nav", "footer", "aside") or (marks.strip() and BOILER.search(marks)):
+                if len(el.get_text(" ", strip=True)) < 0.6 * total:
+                    removable.append(el)
+        for el in removable:
+            for a in el.find_all("a"):
+                a["data-menu"] = "1"
+    site = site_of(urlsplit(base).hostname or "")
+    first, rest, seen = [], [], set()
+    for a in body.find_all("a", href=True):
+        href = a["href"].strip()
+        if href.startswith(("javascript:", "mailto:", "tel:", "#")):
+            continue
+        full = urljoin(base, href).split("#")[0]
+        name = " ".join(a.get_text(" ", strip=True).split())[:40]
+        host = (urlsplit(full).hostname or "").lower()
+        if not name or full in seen or not (host == site or host.endswith("." + site)):
+            continue
+        seen.add(full)
+        if any(w in name.lower() for w in LINK_WORDS):
+            first.append((name, full))
+        elif not a.has_attr("data-menu"):
+            rest.append((name, full))
+    for el in removable:
+        if not getattr(el, "decomposed", False):
+            el.decompose()
+    expand_tables(soup)
+    text = clean_lines(markdownify(str(body), heading_style="ATX", strip=["a"]))
+    if strip and len(text) < 200 and total > 600:  # 본문까지 지워진 경우에는 지우지 않고 다시 만든다
+        return parse(html, base, strip=False)
+    return title, text, first + rest, total
+
+
+def link_section(links: list[tuple[str, str]]) -> str:
+    if not links:
+        return ""
+    lines, used = [], 0
+    for name, url in links:
+        ln = f"- {name} — {url}"
+        if used + len(ln) + 1 > LINK_CHARS:
+            break
+        lines.append(ln)
+        used += len(ln) + 1
+    more = f" (모두 {len(links)}개 가운데 앞의 {len(lines)}개)" if len(lines) < len(links) else ""
+    return f"\n\n## 이 페이지의 링크{more}\n" + "\n".join(lines)
+
+
+def split_parts(text: str, first_budget: int, budget: int) -> list[str]:
+    """글을 줄 단위로 나눈다. 표 가운데서 나뉘면 다음 조각 앞에 그 표의 머리 줄을 다시 붙인다."""
+    lines: list[str] = []
+    for ln in text.split("\n"):
+        while len(ln) > 1500:
+            lines.append(ln[:1500])
+            ln = ln[1500:]
+        lines.append(ln)
+    parts, cur, size = [], [], 0
+    head: list[str] = []
+    in_table = 0  # 지금 표의 몇 번째 줄인지
+    limit = max(first_budget, 800)
+    for ln in lines:
+        if ln.startswith("|"):
+            in_table += 1
+            if in_table == 1:
+                head = [ln]
+            elif in_table == 2 and set(ln) <= set("|-: "):
+                head.append(ln)
+        else:
+            in_table, head = 0, []
+        if size + len(ln) + 1 > limit and cur:
+            parts.append("\n".join(cur).strip())
+            limit = budget
+            cur, size = [], 0
+            if in_table > len(head) and len(head) == 2:
+                cur = list(head)
+                size = sum(len(h) + 1 for h in cur)
+        cur.append(ln)
+        size += len(ln) + 1
+    if cur:
+        parts.append("\n".join(cur).strip())
+    return [p for p in parts if p] or [""]
 
 
 @mcp.tool()
-async def read_school_page(url: str) -> str:
-    """대학 공식 사이트의 웹 페이지 한 장을 읽어 글과 링크를 마크다운으로 돌려준다.
+async def read_school_page(url: str, part: int = 1) -> str:
+    """대학 공식 사이트의 웹 페이지 한 장을 읽어 본문 글과 링크 목록을 돌려준다.
 
     졸업요건, 학사 안내, 교육과정처럼 학교가 공개한 페이지를 읽을 때 쓴다.
     주소는 대학 공식 도메인(.ac.kr 또는 .edu)이어야 하고, 그 밖의 주소는 읽지 않고 거절 사유를 돌려준다.
     PDF, HWP 같은 파일은 읽지 못한다. 한 번에 주소 하나만 읽는다.
+    본문이 길면 여러 쪽으로 나누어 준다. 결과 첫머리의 "쪽: 1/3"은 3쪽 가운데 1쪽이라는 뜻이고,
+    다음 쪽은 같은 주소에 part=2, part=3을 넣어 읽는다. 링크 목록은 1쪽에만 있다.
 
     Args:
         url: 읽을 페이지의 전체 주소. 예: https://www.example.ac.kr/haksa/graduation
+        part: 읽을 쪽 번호. 처음에는 1.
     """
     current = url.strip()
     retried = False
@@ -205,22 +303,30 @@ async def read_school_page(url: str) -> str:
                 html = raw.decode("utf-8", errors="replace")
             if "�" in html[:3000] and encoding.lower().replace("-", "") == "utf8":
                 html = raw.decode("euc-kr", errors="replace")
-            text = to_markdown(html, current) if "html" in ctype else html
-            if "html" in ctype and len(text) < 300:
-                target = script_redirect(html)
-                nxt = urljoin(current, target) if target else None
-                if nxt and nxt.rstrip("/") != current.rstrip("/"):
-                    current = nxt
-                    continue
-                if "location" in html:
-                    return f"읽지 못함: 이 주소는 스크립트로 다른 화면에 넘어갑니다. 브라우저에서 열린 뒤의 주소를 넣어 주세요. (주소: {current})"
-            if not text.strip():
+            if "html" in ctype:
+                title, text, links, total = parse(html, current)
+                if total < 300:
+                    target = script_redirect(html)
+                    nxt = urljoin(current, target) if target else None
+                    if nxt and nxt.rstrip("/") != current.rstrip("/"):
+                        current = nxt
+                        continue
+                    if "location" in html:
+                        return f"읽지 못함: 이 주소는 스크립트로 다른 화면에 넘어갑니다. 브라우저에서 열린 뒤의 주소를 넣어 주세요. (주소: {current})"
+            else:
+                title, text, links = "", html.strip(), []
+            if not text.strip() and not links:
                 return f"읽지 못함: 페이지에 글이 없습니다. (주소: {current})"
-            note = ""
-            if len(text) > MAX_CHARS:
-                text = text[:MAX_CHARS]
-                note = "\n\n(내용이 길어 앞부분만 돌려줍니다.)"
-            return f"읽은 주소: {current}\n\n{text}{note}"
+            text = text[:MAX_CHARS]
+            tail = link_section(links)
+            head_len = len(current) + len(title) + 80
+            parts = split_parts(text, PART_CHARS - head_len - len(tail), PART_CHARS - head_len)
+            n = len(parts)
+            if part < 1 or part > n:
+                return f"읽지 못함: 이 페이지는 {n}쪽까지 있습니다. (주소: {current})"
+            page = f"쪽: {part}/{n}" + (f" (다음 쪽은 같은 주소에 part={part + 1})" if part < n else "")
+            head = f"읽은 주소: {current}\n" + (f"제목: {title}\n" if title else "") + page
+            return f"{head}\n\n## 본문\n{parts[part - 1]}" + (tail if part == 1 else "")
     return f"읽지 못함: 주소가 너무 여러 번 다른 곳으로 넘어갑니다. (주소: {url})"
 
 
