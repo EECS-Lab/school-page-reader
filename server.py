@@ -157,6 +157,16 @@ def clean_lines(text: str) -> str:
     return "\n".join(out).strip()
 
 
+def holds_content(el) -> bool:
+    """이름만 보면 메뉴·배너 같지만 실제로는 본문을 담은 영역인가. 표가 있거나 링크가 아닌 글이 길면 본문으로 본다."""
+    for table in el.find_all("table"):
+        if len(table.find_all("tr")) >= 2 and len(table.get_text(" ", strip=True)) >= 40:
+            return True
+    text = len(el.get_text(" ", strip=True))
+    linked = sum(len(a.get_text(" ", strip=True)) for a in el.find_all("a"))
+    return text - linked >= 500 and linked < 0.5 * text
+
+
 def parse(html: str, base: str, strip: bool = True) -> tuple[str, str, list[tuple[str, str]], int]:
     """(제목, 본문 마크다운, 링크 목록, 페이지 전체 글 길이). strip이면 메뉴·머리·바닥 영역을 본문에서 뺀다."""
     soup = BeautifulSoup(html, "html.parser")
@@ -171,8 +181,9 @@ def parse(html: str, base: str, strip: bool = True) -> tuple[str, str, list[tupl
             if el.name in ("html", "body", "main"):
                 continue
             marks = " ".join([el.get("id") or ""] + (el.get("class") or []))
-            if el.name in ("header", "nav", "footer", "aside") or (marks.strip() and BOILER.search(marks)):
-                if len(el.get_text(" ", strip=True)) < 0.6 * total:
+            semantic = el.name in ("header", "nav", "footer", "aside")
+            if semantic or (marks.strip() and BOILER.search(marks)):
+                if len(el.get_text(" ", strip=True)) < 0.6 * total and (semantic or not holds_content(el)):
                     removable.append(el)
         for el in removable:
             for a in el.find_all("a"):
