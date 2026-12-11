@@ -39,7 +39,7 @@ mcp = FastMCP(
 )
 
 
-def check_url(url: str) -> str | None:
+async def check_url(url: str) -> str | None:
     """읽어도 되는 주소면 None, 아니면 거절 사유."""
     parts = urlsplit(url)
     if parts.scheme not in ("http", "https"):
@@ -52,14 +52,19 @@ def check_url(url: str) -> str | None:
     if parts.username or parts.password:
         return "계정 정보가 든 주소는 읽지 않습니다."
     try:
-        infos = socket.getaddrinfo(host, None)
-    except OSError:
+        # 이름 풀이는 오래 걸릴 수 있어 따로 돌린다(다른 요청을 막지 않게).
+        infos = await asyncio.wait_for(asyncio.to_thread(socket.getaddrinfo, host, None), timeout=8)
+    except (OSError, asyncio.TimeoutError):
         return "주소를 찾을 수 없습니다."
     for info in infos:
         ip = ipaddress.ip_address(info[4][0])
         if not ip.is_global:
             return "공개 인터넷 주소가 아니어서 읽지 않습니다."
     return None
+
+
+MERGED_UP = " (위 칸과 합쳐진 칸)"
+MERGED_LEFT = " (왼쪽 칸과 합쳐진 칸)"
 
 
 def expand_tables(soup: BeautifulSoup) -> None:
@@ -88,10 +93,13 @@ def expand_tables(soup: BeautifulSoup) -> None:
                     rs = max(1, min(int(cell.get("rowspan", 1)), 60))
                 except ValueError:
                     cs, rs = 1, 1
-                for _ in range(cs):
-                    line.append(text)
+                # 값이 든 칸(td, 숫자 있음)이 합쳐져 있으면 되풀이한 칸에 표시를 붙인다.
+                # 표시가 없으면 "두 줄을 합쳐 36학점"을 "줄마다 36학점"으로 잘못 읽게 된다.
+                mark = cell.name == "td" and any(ch.isdigit() for ch in text)
+                for i in range(cs):
+                    line.append(text + MERGED_LEFT if mark and i > 0 else text)
                     if rs > 1:
-                        carry[col] = (rs - 1, text)
+                        carry[col] = (rs - 1, text + MERGED_UP if mark else text)
                     col += 1
             while col in carry:
                 left, text = carry[col]
@@ -272,6 +280,8 @@ async def read_school_page(url: str, part: int = 1) -> str:
     PDF, HWP 같은 파일은 읽지 못한다. 한 번에 주소 하나만 읽는다.
     본문이 길면 여러 쪽으로 나누어 준다. 결과 첫머리의 "쪽: 1/3"은 3쪽 가운데 1쪽이라는 뜻이고,
     다음 쪽은 같은 주소에 part=2, part=3을 넣어 읽는다. 링크 목록은 1쪽에만 있다.
+    표에서 "(위 칸과 합쳐진 칸)", "(왼쪽 칸과 합쳐진 칸)"이 붙은 값은 따로 있는 값이 아니다.
+    원래 표에서 위(왼쪽) 칸과 한 칸으로 합쳐져 한 번만 적힌 값을 줄마다 되풀이해 보여 준 것이다.
 
     Args:
         url: 읽을 페이지의 전체 주소. 예: https://www.example.ac.kr/haksa/graduation
@@ -281,7 +291,7 @@ async def read_school_page(url: str, part: int = 1) -> str:
     retried = False
     async with httpx.AsyncClient(follow_redirects=False, timeout=TIMEOUT, headers={"User-Agent": UA}) as client:
         for _ in range(MAX_REDIRECTS + 2):
-            reason = check_url(current)
+            reason = await check_url(current)
             if reason:
                 return f"읽지 못함: {reason} (주소: {current})"
             try:
